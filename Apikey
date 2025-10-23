@@ -1,0 +1,285 @@
+mi-api-key-system/
+├─ server.js
+├─ package.json
+├─ .env           ← Variables de entorno (replit Secrets)
+├─ db.sqlite      ← Opcional, si quieres datos de ejemplo
+├─ frontend/
+│   ├─ package.json
+│   ├─ src/
+│   └─ public/
+└─ README.md
+
+PORT=3000
+BASE_URL=https://tu-replit-url.repl.co
+SMTP_USER=tu@gmail.com
+SMTP_PASS=tu-app-password
+STRIPE_SECRET_KEY=sk_test_xxx
+STRIPE_PUBLISHABLE_KEY=pk_test_xxx
+STRIPE_WEBHOOK_SECRET=whsec_xxx
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, () => console.log(`Servidor escuchando en ${PORT}`));
+require('dotenv').config();
+const express = require('express');
+const bodyParser = require('body-parser');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
+const sqlite3 = require('sqlite3').verbose();
+const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+
+const app = express();
+app.use(bodyParser.json());
+
+// --- Base de datos ---
+const db = new sqlite3.Database('./db.sqlite');
+db.serialize(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS users (
+    email TEXT PRIMARY KEY,
+    passwordHash TEXT,
+    verified INTEGER,
+    verifyToken TEXT,
+    apiKeyHash TEXT,
+    apiKeyCreatedAt INTEGER,
+    plan TEXT DEFAULT 'Gratis',
+    requestsThisMonth INTEGER DEFAULT 0
+  )`);
+});
+
+// --- Utils ---
+const genRandomString = (bytes = 32) => crypto.randomBytes(bytes).toString('hex');
+const hashVal = val => crypto.createHash('sha256').update(val).digest('hex');
+
+// --- Email ---
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+});
+
+// --- Configuración ---
+const MAX_AGE = 30 * 24 * 60 * 60 * 1000; // 30 días
+const EXPIRY_WARNING = 3 * 24 * 60 * 60 * 1000; // 3 días antes
+
+// --- Registro ---
+app.post('/register', (req, res) => {
+  const { email, password, plan } = req.body;
+  if (!email || !password) return res.status(400).send('Faltan datos');
+
+  db.get('SELECT * FROM users WHERE email = ?', [email], (err, row) => {
+    if (row) return res.status(400).send('Usuario ya registrado');
+
+    const verifyToken = genRandomString(20);
+    const passwordHash = hashVal(password);
+    db.run('INSERT INTO users(email, passwordHash, verified, verifyToken, plan) VALUES (?,?,?,?,?)',
+      [email, passwordHash, 0, verifyToken, plan || 'Gratis']);
+
+    const link = `${process.env.BASE_URL}/verify?email=${encodeURIComponent(email)}&token=${verifyToken}`;
+    transporter.sendMail({
+      to: email,
+      from: process.env.SMTP_USER,
+      subject: 'Verifica tu correo',
+      text: `Haz click aquí para verificar: ${link}`
+    }).catch(console.error);
+
+    res.send('Registrado. Revisa tu correo para verificar');
+  });
+});
+
+// --- Verificación ---
+app.get('/verify', (req, res) => {
+  const { email, token } = req.query;
+  db.get('SELECT * FROM users WHERE email = ? AND verifyToken = ?', [email, token], (err, row) => {
+    if (!row) return res.status(400).send('Token inválido');
+
+    const apiKey = genRandomString(32);
+    const apiKeyHash = hashVal(apiKey);
+    const now = Date.now();
+
+    db.run('UPDATE users SET verified=1, verifyToken=NULL, apiKeyHash=?, apiKeyCreatedAt=? WHERE email=?',
+      [apiKeyHash, now, email]);
+
+    res.send(`Email verificado ✅. Tu API key (guárdala): ${apiKey}`);
+  });
+});
+
+// --- Middleware autenticación y expiración ---
+function requireApiKey(req, res, next) {
+  const auth = req.headers['authorization'];
+  if (!auth) return res.status(401).send('No Authorization header');
+
+  const parts = auth.split(' ');
+  if (parts.length !== 2 || parts[0] !== 'Bearer') return res.status(401).send('Formato inválido');
+
+  const providedHash = hashVal(parts[1]);
+
+  db.get('SELECT email, apiKeyCreatedAt, plan, requestsThisMonth FROM users WHERE apiKeyHash = ? AND verified=1', [providedHash], (err, row) => {
+    if (!row) return res.status(403).send('API key inválida');
+    if (Date.now() - row.apiKeyCreatedAt > MAX_AGE) return res.status(403).send('API key expirada');
+
+    // --- Límite de requests según plan ---
+    const limits = { 'Gratis': 500, 'Básico': 5000, 'Pro': 50000, 'Premium': 200000 };
+    if (row.requestsThisMonth >= limits[row.plan]) return res.status(429).send('Límite mensual alcanzado');
+
+    // Incrementar contador
+    db.run('UPDATE users SET requestsThisMonth=requestsThisMonth+1 WHERE email=?', [row.email]);
+    req.userEmail = row.email;
+    req.userPlan = row.plan;
+    next();
+  });
+}
+
+// --- Endpoint protegido ---
+app.get('/mi-recurso', requireApiKey, (req, res) => {
+  res.send(`Hola ${req.userEmail}, este es un recurso protegido 🔐`);
+});
+
+// --- Renovación API key ---
+app.post('/renew', (req, res) => {
+  const { email } = req.body;
+  db.get('SELECT * FROM users WHERE email=? AND verified=1', [email], (err, row) => {
+    if (!row) return res.status(404).send('Usuario no encontrado');
+
+    const newApiKey = genRandomString(32);
+    const newApiKeyHash = hashVal(newApiKey);
+    const now = Date.now();
+    db.run('UPDATE users SET apiKeyHash=?, apiKeyCreatedAt=? WHERE email=?', [newApiKeyHash, now, email]);
+
+    res.send(`Tu nueva API key: ${newApiKey} (guárdala, solo se muestra una vez)`);
+  });
+});
+
+// --- Stripe Checkout ---
+app.post('/create-checkout-session', async (req, res) => {
+  const { plan, email } = req.body;
+  const prices = { 'Básico': 'price_123', 'Pro': 'price_456', 'Premium': 'price_789' }; // IDs Stripe
+
+  const session = await stripe.checkout.sessions.create({
+    payment_method_types: ['card'],
+    line_items: [{ price: prices[plan], quantity: 1 }],
+    mode: 'subscription',
+    success_url: `${process.env.BASE_URL}/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${process.env.BASE_URL}/cancel`,
+    customer_email: email
+  });
+
+  res.json({ url: session.url });
+});
+
+// --- Stripe Webhook ---
+app.post('/webhook', express.raw({ type: 'application/json' }), (req, res) => {
+  const sig = req.headers['stripe-signature'];
+  let event;
+
+  try { event = stripe.webhooks.constructEvent(req.body, sig, process.env.STRIPE_WEBHOOK_SECRET); }
+  catch (err) { return res.status(400).send(`Webhook Error: ${err.message}`); }
+
+  if (event.type === 'checkout.session.completed') {
+    const session = event.data.object;
+    const email = session.customer_email;
+    const plan = Object.keys({ 'Básico': 'price_123', 'Pro': 'price_456', 'Premium': 'price_789' }).find(p => p && session.amount_total); // mapear según precio
+
+    const newApiKey = genRandomString(32);
+    const newApiKeyHash = hashVal(newApiKey);
+    const now = Date.now();
+
+    db.run('UPDATE users SET plan=?, apiKeyHash=?, apiKeyCreatedAt=? WHERE email=?', [plan, newApiKeyHash, now, email]);
+  }
+
+  res.json({ received: true });
+});
+
+// --- Cron diario para avisos de expiración ---
+setInterval(() => {
+  const now = Date.now();
+  db.all('SELECT email, apiKeyCreatedAt FROM users WHERE verified=1', [], (err, rows) => {
+    rows.forEach(u => {
+      if (now - u.apiKeyCreatedAt > (MAX_AGE - EXPIRY_WARNING)) {
+        transporter.sendMail({
+          to: u.email,
+          from: process.env.SMTP_USER,
+          subject: 'Tu API key está por expirar',
+          text: 'Tu API key expirará en 3 días. Renueva tu key en: ' + process.env.BASE_URL + '/renew'
+        }).catch(console.error);
+      }
+    });
+  });
+}, 24 * 60 * 60 * 1000); // cada 24h
+
+// --- Iniciar servidor ---
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, () => console.log(`Servidor escuchando en ${PORT}`));
+frontend/
+├─ index.html       ← Landing page
+├─ style.css        ← Estilos básicos
+└─ main.js          ← Scripts (opcional)
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mi API Key System</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="container">
+    <img src="https://source.unsplash.com/800x300/?technology,code" alt="Imagen tecnológica" class="hero-image">
+    <h1>Bienvenido a Mi API Key System</h1>
+    <p>Regístrate y obtén tu API key para acceder a nuestros recursos protegidos.</p>
+    <a href="/register.html" class="btn">Regístrate</a>
+    <a href="/login.html" class="btn secondary">Iniciar sesión</a>
+  </div>
+</body>
+</html>
+body {
+  font-family: Arial, sans-serif;
+  background: #f4f4f4;
+  margin: 0;
+  padding: 0;
+  text-align: center;
+}
+
+.container {
+  max-width: 600px;
+  margin: 50px auto;
+  padding: 20px;
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 4px 10px rgba(0,0,0,0.1);
+}
+
+.hero-image {
+  width: 100%;
+  border-radius: 12px;
+  margin-bottom: 20px;
+}
+
+h1 {
+  color: #333;
+}
+
+p {
+  color: #555;
+}
+
+.btn {
+  display: inline-block;
+  padding: 12px 25px;
+  margin: 10px 5px;
+  background-color: #007bff;
+  color: white;
+  text-decoration: none;
+  border-radius: 8px;
+  transition: background 0.3s;
+}
+
+.btn:hover {
+  background-color: #0056b3;
+}
+
+.btn.secondary {
+  background-color: #6c757d;
+}
+
+.btn.secondary:hover {
+  background-color: #4e555b;
+}
